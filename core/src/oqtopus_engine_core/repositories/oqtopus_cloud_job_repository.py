@@ -5,9 +5,9 @@ import time
 from collections.abc import Callable, Coroutine
 from typing import Any, TypeVar
 
+from oqtopus_engine_core.auth import build_api_client
 from oqtopus_engine_core.framework import Job, JobOutput, JobRepository
 from oqtopus_engine_core.interfaces.oqtopus_cloud import (
-    ApiClient,
     Configuration,
     JobsApi,
 )
@@ -35,17 +35,32 @@ class OqtopusCloudJobRepository(JobRepository):
         api_request_timeout_seconds: int = 10,
         file_op_timeout_seconds: int = 60,
         max_file_size: int = 10485760,
+        auth_mode: str = "",
+        oidc_token_url: str = "",
+        oidc_client_id: str = "",
+        oidc_client_secret: str = "",
+        oidc_scope: str = "",
+        oidc_expiry_skew_seconds: int = 60,
     ) -> None:
         """Initialize the job repository with the API URL and interval.
 
         Args:
             url: The endpoint URL to fetch jobs from.
-            api_key: The API key for authentication.
+            api_key: The API key for authentication (``auth_mode="api_key"``).
             proxy: The proxy URL for the API request.
             workers: The number of concurrent workers to use for API requests.
             api_request_timeout_seconds: Timeout for Jobs API HTTP requests.
             file_op_timeout_seconds: Timeout for file upload and download.
             max_file_size: Maximum allowed size for uploaded ZIP payloads.
+            auth_mode: ``"api_key"`` (static ``x-api-key`` header) or ``"oidc"``
+                (OAuth2 client-credentials bearer token). Required: an
+                empty value raises ``ValueError``.
+            oidc_token_url: IdP token endpoint (``auth_mode="oidc"``).
+            oidc_client_id: Confidential client id (``auth_mode="oidc"``).
+            oidc_client_secret: Confidential client secret (``auth_mode="oidc"``).
+            oidc_scope: Space-delimited scopes to request, e.g. ``provider.write``.
+            oidc_expiry_skew_seconds: Refresh the token this many seconds before
+                it expires.
 
         """
         super().__init__()
@@ -54,10 +69,15 @@ class OqtopusCloudJobRepository(JobRepository):
         rest_config.host = url
         if proxy:
             rest_config.proxy = proxy
-        api_client = ApiClient(
-            configuration=rest_config,
-            header_name="x-api-key",
-            header_value=api_key,
+        api_client = build_api_client(
+            rest_config,
+            api_key=api_key,
+            auth_mode=auth_mode,
+            oidc_token_url=oidc_token_url,
+            oidc_client_id=oidc_client_id,
+            oidc_client_secret=oidc_client_secret,
+            oidc_scope=oidc_scope,
+            oidc_expiry_skew_seconds=oidc_expiry_skew_seconds,
         )
         self._jobs_api = JobsApi(api_client=api_client)
         self._sem = asyncio.Semaphore(workers)
@@ -85,6 +105,35 @@ class OqtopusCloudJobRepository(JobRepository):
                 "file_op_timeout_seconds": file_op_timeout_seconds,
             },
         )
+
+    @staticmethod
+    def _is_repository_tracked(job: Job) -> bool:
+        """Guard against Cloud requests for a Job with no repository entity.
+
+        Callers (DeviceGatewayStep, FailJobRepositoryHandler,
+        MpAutoCombiningBuffer) are expected to have already resolved each
+        Job to the correct repository-tracked target via
+        `resolve_repository_jobs` before calling into this repository, so
+        this is a last line of defense: it should not normally trigger.
+        `job.repository_job_id is None` means the job has no Cloud entity
+        of its own (an MP-auto-combined job); `!= job.job_id` means it is
+        an internal child (its
+        repository_job_id names its parent instead).
+
+        Returns:
+            True if the request should proceed.
+
+        """
+        if job.repository_job_id is None or job.repository_job_id != job.job_id:
+            logger.warning(
+                "skip repository call for non-tracked job",
+                extra={
+                    "job_id": job.job_id,
+                    "repository_job_id": job.repository_job_id,
+                },
+            )
+            return False
+        return True
 
     async def _request_with_error_logging(
         self,
@@ -166,6 +215,8 @@ class OqtopusCloudJobRepository(JobRepository):
         self,
         job_id: str,
         coroutine: Coroutine[Any, Any, Any],
+        *,
+        propagate: bool = False,
     ) -> None:
         """Schedule a coroutine for the given job_id while preserving execution order.
 
@@ -209,6 +260,14 @@ class OqtopusCloudJobRepository(JobRepository):
                 The coroutine that performs the actual operation
                 (typically an HTTP request).
 
+            propagate:
+                If ``True``, an exception raised by ``coroutine`` (not by a
+                previous task in the chain) is re-raised after being logged,
+                so it reaches the caller awaiting this method. If ``False``
+                (default), the exception is only logged and swallowed, and
+                subsequent operations for the same ``job_id`` proceed as if
+                nothing happened.
+
         """
         async with self._job_tails_lock:
             previous = self._job_tails.get(job_id)
@@ -237,6 +296,8 @@ class OqtopusCloudJobRepository(JobRepository):
                         "job task failed",
                         extra={"job_id": job_id},
                     )
+                    if propagate:
+                        raise
 
             # Create the new task and set it as the new tail.
             task = asyncio.create_task(runner())
@@ -343,6 +404,9 @@ class OqtopusCloudJobRepository(JobRepository):
         jobs: list[Job] = []
         for job_oas in response:  # type: ignore[attr-defined]
             job = Job(**job_oas.to_dict())  # type: ignore[call-arg]
+            # Every job fetched from Cloud is itself the repository-tracked
+            # entity (never an internal estimation child or combined job).
+            job.repository_job_id = job.job_id
             jobs.append(job)
         return jobs
 
@@ -428,10 +492,7 @@ class OqtopusCloudJobRepository(JobRepository):
 
         logger.info(
             "job input download started",
-            extra={
-                **extra,
-                "presigned_url": job.input,
-            },
+            extra={**extra},
         )
 
         start = time.perf_counter()
@@ -447,7 +508,6 @@ class OqtopusCloudJobRepository(JobRepository):
             extra={
                 "elapsed_ms": round(elapsed_ms, 3),
                 **extra,
-                "presigned_url": job.input,
             },
         )
 
@@ -467,6 +527,8 @@ class OqtopusCloudJobRepository(JobRepository):
             ValueError: If the number of returned URLs does not match ``outputs``.
 
         """
+        if not self._is_repository_tracked(job):
+            return
         urls = await self.get_job_upload_urls(
             job=job,
             items=[item for item, _, _, _ in outputs],
@@ -572,16 +634,28 @@ class OqtopusCloudJobRepository(JobRepository):
     async def update_job_status(
         self,
         job: Job,
+        *,
+        include_output_files: bool = True,
     ) -> None:
         """Send a PATCH request to update job status and related data.
 
         Args:
             job: The job to patch.
+            include_output_files:
+                If ``True`` (default), the current ``job.output_files`` is
+                included in the request body. If ``False``, ``output_files``
+                is omitted from the request entirely (dropped during
+                serialization rather than sent as ``null``, since only
+                ``status`` is required by the API). Callers pass ``False``
+                when the update carries no new information about job
+                outputs, e.g. an early ``ready`` -> ``running`` transition.
 
         """
+        if not self._is_repository_tracked(job):
+            return
         body = JobsJobStatusUpdate(
             status=job.status,
-            output_files=job.output_files,
+            output_files=job.output_files if include_output_files else None,
             message=job.message,
             execution_time=job.execution_time,
         )
@@ -626,12 +700,15 @@ class OqtopusCloudJobRepository(JobRepository):
         self,
         job: Job,
         *,
+        include_output_files: bool = True,
         preserve_order: bool = True,
     ) -> None:
         """Send a PATCH request to update job status without waiting.
 
         Args:
             job: The job to patch
+            include_output_files:
+                Forwarded to :meth:`update_job_status`; see there for details.
             preserve_order:
                 If ``True`` (default), operations targeting the same ``job_id``
                 are executed sequentially so that updates cannot overtake each
@@ -639,24 +716,75 @@ class OqtopusCloudJobRepository(JobRepository):
                 request may run concurrently with other updates for the same job.
 
         """
-        # Take a shallow copy immediately to capture the current 'status'.
-        # This prevents the value from changing while waiting in the queue.
-        output_files_snapshot = copy.deepcopy(job.output_files)
+        # Take a shallow copy immediately to capture 'status', 'message' and
+        # 'execution_time' as they are at call time, so they cannot change
+        # while this task is waiting in the per-job queue.
         job_snapshot = job.model_copy(deep=False)
-        job_snapshot.output_files = output_files_snapshot
+
+        async def _patch() -> None:
+            if include_output_files:
+                # Unlike the scalar fields above, 'output_files' is read here,
+                # at execution time, instead of being snapshotted at call
+                # time. Outputs such as transpile_result/combined_program are
+                # appended to job.output_files only after their upload
+                # completes (see upload_job_outputs_nowait), and
+                # preserve_order=True guarantees those uploads have already
+                # finished by the time this coroutine runs.
+                job_snapshot.output_files = list(job.output_files)
+            await self.update_job_status(
+                job_snapshot, include_output_files=include_output_files
+            )
 
         if preserve_order:
-            task = asyncio.create_task(
-                self._enqueue_and_run(job.job_id, self.update_job_status(job_snapshot))
-            )
+            task = asyncio.create_task(self._enqueue_and_run(job.job_id, _patch()))
         else:
-            task = asyncio.create_task(self.update_job_status(job_snapshot))
+            task = asyncio.create_task(_patch())
 
         self._track_background_request(
             task,
             label="PATCH /jobs/{job_id}/status",
             extra={"job_id": job.job_id, "job_type": job.job_type},
         )
+
+    async def update_job_status_ordered(
+        self,
+        job: Job,
+        *,
+        include_output_files: bool = True,
+    ) -> None:
+        """Send a PATCH request to update job status, awaiting the result.
+
+        Preserves the same per-``job_id`` FIFO ordering as
+        `update_job_status_nowait` (so this update waits for any previously
+        queued output uploads or status updates for the same job to finish
+        before its own `job.output_files` snapshot is taken), but unlike that
+        method, this one is awaited directly by the caller and re-raises any
+        exception instead of only logging it. Intended for terminal status
+        transitions where the caller must know whether the update succeeded.
+
+        Args:
+            job: The job to patch
+            include_output_files:
+                Forwarded to :meth:`update_job_status`; see there for details.
+
+        """
+        # Take a shallow copy immediately to capture 'status', 'message' and
+        # 'execution_time' as they are at call time, so they cannot change
+        # while this task is waiting in the per-job queue.
+        job_snapshot = job.model_copy(deep=False)
+
+        async def _patch() -> None:
+            if include_output_files:
+                # See the identical comment in update_job_status_nowait:
+                # reading 'output_files' here (at execution time) instead of
+                # at call time relies on this task's position in the
+                # per-job_id queue to guarantee prior uploads have finished.
+                job_snapshot.output_files = list(job.output_files)
+            await self.update_job_status(
+                job_snapshot, include_output_files=include_output_files
+            )
+
+        await self._enqueue_and_run(job.job_id, _patch(), propagate=True)
 
     async def update_job_transpiler_info(
         self,
@@ -668,6 +796,8 @@ class OqtopusCloudJobRepository(JobRepository):
             job: The job to update.
 
         """
+        if not self._is_repository_tracked(job):
+            return
         # Use deepcopy for transpiler_info to ensure all nested structures
         # are preserved as they were at the moment of the call.
         body = copy.deepcopy(job.transpiler_info)

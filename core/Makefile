@@ -2,13 +2,21 @@ SHELL := bash
 .SHELLFLAGS := -eu -o pipefail -c
 .DEFAULT_GOAL := help
 
-.PHONY: run run-sse format lint test verify help
+.PHONY: install run run-sse run-slurm-simulator format lint test test-slurm-process verify help
+
+install: ## Install dependencies and make the SLURM scripts executable
+	@uv sync --all-groups
+	@chmod +x ../deployment/slurm/run_qulacs_mpi.py ../deployment/slurm/run_qulacs_mpi_job.sh
+	@chmod +x ../test-infra/scheduler/slurm/host-bridge.sh ../test-infra/scheduler/slurm/run_qulacs_mpi_job.sh ../test-infra/scheduler/slurm/smoke.sh ../test-infra/scheduler/slurm/host-cli/*
 
 run: ## Run application
 	@uv run python -m oqtopus_engine_core.app -c config/config.yaml -l config/logging.yaml
 
 run-sse: ## Run application with SSE engine configuration
 	@uv run python -m oqtopus_engine_core.app -c config/sse_engine_config.yaml -l config/sse_engine_logging.yaml
+
+run-slurm-simulator: ## Run application with SLURM simulator configuration
+	@uv run python -m oqtopus_engine_core.app -c config/slurm_simulator_config.yaml -l config/logging.yaml
 
 format: ## Run code formatting
 	@uv run ruff check --fix
@@ -22,6 +30,9 @@ lint: ## Run linting
 
 test: ## Run tests
 	@uv run pytest
+
+test-slurm-process: ## Run the fake-SLURM process integration tests
+	@uv run pytest -q tests/slurm_process_e2e/test_fake_slurm_process.py
 
 verify: format lint test ## Run all verification steps (formatting, linting, testing)
 
