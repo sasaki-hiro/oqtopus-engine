@@ -10,6 +10,8 @@ ARG GID=1000
 
 # Install the project into `/app`
 WORKDIR /app
+RUN mkdir -p logs && chmod -R 777 logs
+RUN mkdir -p /shares/metrics && chmod 777 /shares/metrics
 
 # Install tools
 RUN apt-get update && apt-get install -y --no-install-recommends \
