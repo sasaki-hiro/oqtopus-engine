@@ -53,4 +53,4 @@ RUN --mount=type=cache,target=~/.cache/uv \
     uv sync --locked --no-dev
 
 # Run the application
-CMD ["uv", "run", "python", "src/oqtopus_engine_core/app.py", "-c", "config/config.yaml", "-l", "config/logging.yaml"]
+CMD [".venv/bin/python", "src/oqtopus_engine_core/app.py", "-c", "config/config.yaml", "-l", "config/logging.yaml"]
